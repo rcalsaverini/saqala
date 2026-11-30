@@ -1,0 +1,6 @@
+{
+    "include": ["fixtures"],
+    "typeCheckingMode": "standard",
+    "venvPath": "../..",
+    "venv": ".venv"
+}
