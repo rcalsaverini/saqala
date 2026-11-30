@@ -1,0 +1,60 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  check:
+    name: typecheck (${{ matrix.checker }}) + test
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        checker: [mypy, ty, pyright]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          enable-cache: true
+
+      - name: Install Python
+        run: uv python install
+
+      - name: Install dependencies
+        run: uv sync --locked
+
+      - name: Static type check
+        run: |
+          case "${{ matrix.checker }}" in
+            mypy)    uv run mypy src tests ;;
+            ty)      uv run ty check ;;
+            pyright) uv run pyright ;;
+          esac
+
+      - name: Runtime tests
+        run: uv run pytest
+
+  inference-matrix:
+    name: inference fixtures (${{ matrix.checker }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        checker: [mypy, ty, pyright]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          enable-cache: true
+
+      - name: Install Python
+        run: uv python install
+
+      - name: Install dependencies
+        run: uv sync --locked
+
+      - name: Type-inference fixtures
+        run: uv run pytest "tests/types/test_type_inference.py" -k "${{ matrix.checker }}"

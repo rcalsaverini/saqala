@@ -1,0 +1,41 @@
+[project]
+name = "saqala"
+version = "0.1.0"
+description = "Typed relational DSL for Python (type-inference spike skeleton)"
+readme = "README.md"
+license = { file = "LICENSE" }
+authors = [{ name = "Rafael Calsaverini" }]
+requires-python = ">=3.14"
+dependencies = []
+
+[dependency-groups]
+dev = [
+    "mypy>=2.4.1",
+    "pyright>=1.1.414",
+    "pytest>=9.2",
+    "ty>=0.0.115",
+]
+
+[build-system]
+requires = ["uv_build>=0.11,<0.13"]
+build-backend = "uv_build"
+
+[tool.mypy]
+python_version = "3.14"
+strict = true
+files = ["src", "tests"]
+exclude = ["tests/types/fixtures"]
+
+[tool.pyright]
+include = ["src", "tests"]
+exclude = ["tests/types/fixtures", "**/__pycache__", ".venv"]
+typeCheckingMode = "standard"
+venvPath = "."
+venv = ".venv"
+
+[tool.ty.src]
+include = ["src", "tests"]
+exclude = ["tests/types/fixtures"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
