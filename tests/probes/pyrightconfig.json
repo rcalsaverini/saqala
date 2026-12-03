@@ -1,5 +1,5 @@
 {
-    "include": ["fixtures"],
+    "include": ["."],
     "typeCheckingMode": "standard",
     "venvPath": "../..",
     "venv": ".venv"
