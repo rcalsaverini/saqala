@@ -31,9 +31,13 @@ from mypy.types import (
     CallableType,
     Instance,
     LiteralType,
+    NoneType,
+    ProperType,
     TupleType,
     Type,
     TypedDictType,
+    TypeVarType,
+    UnionType,
     UninhabitedType,
     get_proper_type,
 )
@@ -106,26 +110,85 @@ def _row(row: Type) -> _Row | None:
     return None
 
 
+def _row_argument(receiver: ProperType) -> ProperType | None:
+    return get_proper_type(receiver.args[0]) if isinstance(receiver, Instance) and receiver.args else None
+
+
 def _receiver(ctx: MethodContext) -> _Row | None:
-    relation = get_proper_type(ctx.type)
-    return _row(relation.args[0]) if isinstance(relation, Instance) and relation.args else None
+    shape = _row_argument(ctx.type)
+    return _row(shape) if shape is not None else None
+
+
+def _is_projection_scalar(typ: Type) -> bool:
+    """Whether the bound spells a supported logical scalar, possibly nullable."""
+    scalar = get_proper_type(typ)
+    if isinstance(scalar, UnionType):
+        non_null = [item for item in scalar.items if not isinstance(get_proper_type(item), NoneType)]
+        return len(scalar.items) == 2 and len(non_null) == 1 and _is_projection_scalar(non_null[0])
+    return isinstance(scalar, Instance) and scalar.type.fullname in {
+        "builtins.bool", "builtins.int", "builtins.float", "builtins.str",
+    }
+
+
+def _projection_receiver(ctx: MethodContext) -> _Row | None:
+    """Read a native bound as evidence only for a projection that discards S."""
+    shape = _row_argument(ctx.type)
+    if not isinstance(shape, TypeVarType):
+        return _receiver(ctx)
+    bound = get_proper_type(shape.upper_bound)
+    if not isinstance(bound, TypedDictType):
+        return None
+    absent = _forbidden_keys(bound)
+    fields = {name: value for name, value in bound.items.items() if name in bound.required_keys}
+    for name in _literal_names(ctx, 0) or ():
+        if name in absent or (bound.is_closed and name not in bound.items):
+            raise SchemaError("RSC201", f"field {name!r} is absent from the schema bound")
+        if name not in fields:
+            raise SchemaError("RSC202", f"schema bound does not establish field {name!r}")
+        if name in bound.readonly_keys:
+            raise SchemaError("RSC202", f"schema bound does not establish an exact type for read-only field {name!r}")
+        if not _is_projection_scalar(fields[name]):
+            raise SchemaError("RSC202", f"schema bound does not establish a supported scalar type for field {name!r}")
+    return _Row(fields, exact=False, absent=absent)
 
 
 def _callback_signature(ctx: MethodSigContext) -> CallableType:
     """Hide absence witnesses from TypedDict indexing inside row callbacks."""
+    return _readable_callback_signature(ctx, _row_argument(ctx.type))
+
+
+def _projection_signature(ctx: MethodSigContext) -> CallableType:
+    shape = _row_argument(ctx.type)
+    if isinstance(shape, TypeVarType):
+        bound = get_proper_type(shape.upper_bound)
+        if isinstance(bound, TypedDictType):
+            # A native optional item may be indexed by mypy even though the
+            # bound does not establish that it is a column in every input.
+            readable = {
+                name
+                for name in bound.required_keys - bound.readonly_keys
+                if _is_projection_scalar(bound.items[name])
+            }
+            unreadable = bound.items.keys() - readable
+            return _readable_callback_signature(ctx, bound, unreadable)
+    return _readable_callback_signature(ctx, shape)
+
+
+def _readable_callback_signature(
+    ctx: MethodSigContext, shape: ProperType | None, unreadable: set[str] | None = None
+) -> CallableType:
     signature = ctx.default_signature
-    relation = ctx.type
-    if not isinstance(relation, Instance) or not relation.args:
+    if not isinstance(shape, TypedDictType):
         return signature
-    shape = get_proper_type(relation.args[0])
-    if not isinstance(shape, TypedDictType) or not (forbidden := _forbidden_keys(shape)):
+    hidden = _forbidden_keys(shape) if unreadable is None else unreadable
+    if not hidden:
         return signature
     readable = TypedDictType(
-        {name: value for name, value in shape.items.items() if name not in forbidden},
-        set(shape.required_keys),
-        shape.readonly_keys.difference(forbidden),
+        {name: value for name, value in shape.items.items() if name not in hidden},
+        shape.required_keys.difference(hidden),
+        shape.readonly_keys.difference(hidden),
         ctx.api.named_generic_type("typing._TypedDict", []),
-        is_closed=shape.is_closed,
+        is_closed=shape.is_closed and hidden <= _forbidden_keys(shape),
     )
     args = []
     for arg in signature.arg_types:
@@ -179,27 +242,32 @@ def _relation(
     return result.copy_modified(args=[shape])
 
 
-def _checked(operation: Callable[[MethodContext, _Row], Type]) -> Callable[[MethodContext], Type]:
+def _checked(
+    operation: Callable[[MethodContext, _Row], Type],
+    receiver: Callable[[MethodContext], _Row | None] = _receiver,
+) -> Callable[[MethodContext], Type]:
     """Run a hook only when the columns are known, and report algebra errors as mypy errors."""
 
     def hook(ctx: MethodContext) -> Type:
-        row = _receiver(ctx)
-        if row is None:
-            return ctx.default_return_type
         try:
-            return operation(ctx, row)
+            row = receiver(ctx)
+            if row is not None:
+                return operation(ctx, row)
         except SchemaError as error:
             ctx.api.fail(str(error), ctx.context)
-            return ctx.default_return_type
+        return ctx.default_return_type
 
     return hook
 
 
-@_checked
 def _select(ctx: MethodContext, row: _Row) -> Type:
     names, computed = _literal_names(ctx, 0), _computed(ctx, 1)
     if names is None or computed is None:
         return ctx.default_return_type
+    if isinstance(_row_argument(ctx.type), TypeVarType):
+        for name, scalar in computed.items():
+            if not _is_projection_scalar(scalar):
+                raise SchemaError("RSC202", f"cannot establish a supported scalar type for computed field {name!r}")
     kept = row.schema.project(names)
     Schema(kept.fields + _names_only(computed).fields)  # selected and computed names must not collide
     return _relation(ctx, {**{name: row.fields[name] for name in names}, **computed}, True)
@@ -270,7 +338,7 @@ def _as_type(ctx: MethodContext, row: _Row) -> Type:
 
 
 _HOOKS: dict[str, Callable[[MethodContext], Type]] = {
-    f"{RELATION}.select": _select,
+    f"{RELATION}.select": _checked(_select, _projection_receiver),
     f"{RELATION}.add_columns": _add_columns,
     f"{RELATION}.replace_columns": _replace_columns,
     f"{RELATION}.drop": _drop,
@@ -278,7 +346,7 @@ _HOOKS: dict[str, Callable[[MethodContext], Type]] = {
     f"{RELATION}.as_type": _as_type,
 }
 
-_CALLBACK_METHODS = {f"{RELATION}.{name}" for name in ("filter", "project", "select", "add_columns", "replace_columns")}
+_CALLBACK_METHODS = {f"{RELATION}.{name}" for name in ("filter", "project", "add_columns", "replace_columns")}
 
 
 class SaqalaPlugin(Plugin):
@@ -286,6 +354,8 @@ class SaqalaPlugin(Plugin):
         return _HOOKS.get(fullname)
 
     def get_method_signature_hook(self, fullname: str) -> Callable[[MethodSigContext], CallableType] | None:
+        if fullname == f"{RELATION}.select":
+            return _projection_signature
         return _callback_signature if fullname in _CALLBACK_METHODS else None
 
 
