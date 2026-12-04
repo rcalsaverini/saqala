@@ -25,7 +25,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 
 from mypy.nodes import DictExpr, StrExpr
-from mypy.plugin import MethodContext, Plugin
+from mypy.plugin import MethodContext, MethodSigContext, Plugin
 from mypy.subtypes import is_subtype
 from mypy.types import (
     CallableType,
@@ -61,6 +61,7 @@ class _Row:
 
     def require_absent(self, destinations: frozenset[str]) -> None:
         """Prove absence after the schema algebra has ruled out known collisions."""
+        assert destinations.isdisjoint(self.fields)
         # Restrict evidence to these destinations. None is a required field, so
         # the proof needs only explicit absence and closure, with no scalar types.
         evidence = Facts.build({}, self.absent, closed=self.exact)
@@ -74,15 +75,19 @@ def _names_only(names: Sequence[str] | Mapping[str, Type]) -> Schema:
     return Schema(tuple(Field(name, _ANY_SCALAR) for name in names))
 
 
+def _forbidden_keys(shape: TypedDictType) -> frozenset[str]:
+    return frozenset(
+        name
+        for name in shape.readonly_keys - shape.required_keys
+        if isinstance(get_proper_type(shape.items[name]), UninhabitedType)
+    )
+
+
 def _row(row: Type) -> _Row | None:
     """Columns of a TypedDict, NamedTuple or dataclass row type; None when they are not known."""
     proper = get_proper_type(row)
     if isinstance(proper, TypedDictType):
-        absent = frozenset(
-            name
-            for name in proper.readonly_keys - proper.required_keys
-            if isinstance(get_proper_type(proper.items[name]), UninhabitedType)
-        )
+        absent = _forbidden_keys(proper)
         if proper.required_keys != proper.items.keys() - absent:
             return None
         fields = {name: item for name, item in proper.items.items() if name not in absent}
@@ -106,6 +111,31 @@ def _receiver(ctx: MethodContext) -> _Row | None:
     return _row(relation.args[0]) if isinstance(relation, Instance) and relation.args else None
 
 
+def _callback_signature(ctx: MethodSigContext) -> CallableType:
+    """Hide absence witnesses from TypedDict indexing inside row callbacks."""
+    signature = ctx.default_signature
+    relation = ctx.type
+    if not isinstance(relation, Instance) or not relation.args:
+        return signature
+    shape = get_proper_type(relation.args[0])
+    if not isinstance(shape, TypedDictType) or not (forbidden := _forbidden_keys(shape)):
+        return signature
+    readable = TypedDictType(
+        {name: value for name, value in shape.items.items() if name not in forbidden},
+        set(shape.required_keys),
+        shape.readonly_keys.difference(forbidden),
+        ctx.api.named_generic_type("typing._TypedDict", []),
+        is_closed=shape.is_closed,
+    )
+    args = []
+    for arg in signature.arg_types:
+        callback = get_proper_type(arg)
+        if isinstance(callback, CallableType):
+            arg = callback.copy_modified(arg_types=[readable])
+        args.append(arg)
+    return signature.copy_modified(arg_types=args)
+
+
 def _literal_names(ctx: MethodContext, index: int) -> list[str] | None:
     """Positional string arguments, or None if any of them is not a literal."""
     names = []
@@ -126,6 +156,8 @@ def _computed(ctx: MethodContext, index: int) -> dict[str, Type] | None:
         if name is None or not isinstance(function, CallableType):
             return None
         returned = get_proper_type(function.ret_type)
+        if isinstance(returned, UninhabitedType):
+            raise SchemaError("RSC301", f"computed column {name!r} has no value (Never)")
         if isinstance(returned, Instance) and returned.last_known_value is not None:
             returned = returned.copy_modified(last_known_value=None)
         columns[name] = returned
@@ -246,10 +278,15 @@ _HOOKS: dict[str, Callable[[MethodContext], Type]] = {
     f"{RELATION}.as_type": _as_type,
 }
 
+_CALLBACK_METHODS = {f"{RELATION}.{name}" for name in ("filter", "project", "select", "add_columns", "replace_columns")}
+
 
 class SaqalaPlugin(Plugin):
     def get_method_hook(self, fullname: str) -> Callable[[MethodContext], Type] | None:
         return _HOOKS.get(fullname)
+
+    def get_method_signature_hook(self, fullname: str) -> Callable[[MethodSigContext], CallableType] | None:
+        return _callback_signature if fullname in _CALLBACK_METHODS else None
 
 
 def plugin(version: str) -> type[Plugin]:
