@@ -26,11 +26,12 @@ build-backend = "uv_build"
 
 # tests/probes and tests/static hold fixtures with deliberate type errors. They are
 # checked by tests/test_static_typing.py, which asserts every expected diagnostic.
+# tests/aspirational is a separate, intentionally failing language specification.
 [tool.mypy]
 python_version = "3.14"
 strict = true
 files = ["src", "tests"]
-exclude = ["tests/probes", "tests/static"]
+exclude = ["tests/probes", "tests/static", "tests/aspirational"]
 
 [[tool.mypy.overrides]]
 module = ["ibis", "ibis.*", "pyarrow", "pyarrow.*"]
@@ -38,7 +39,7 @@ ignore_missing_imports = true
 
 [tool.pyright]
 include = ["src", "tests"]
-exclude = ["tests/probes", "tests/static", "**/__pycache__", ".venv"]
+exclude = ["tests/probes", "tests/static", "tests/aspirational", "**/__pycache__", ".venv"]
 typeCheckingMode = "standard"
 venvPath = "."
 venv = ".venv"
