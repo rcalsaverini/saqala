@@ -2,36 +2,103 @@
 
 ṣaqala, from the Arabic صَقَلَ, meaning to polish, burnish, smooth, or refine.
 
-A typed relational DSL for Python. See `typed-relational-dsl-specification.md`
-(product requirements and language specification) and
-`typed-relational-schema-inference-design.md` (schema inference and checker
-integration design).
+Typed relational queries over plain Python records. The schema of every query
+is inferred and checked, by your type checker where Python typing allows it
+and when the query is built otherwise. Execution is delegated to
+[Ibis](https://ibis-project.org/) (DuckDB by default).
 
-## Skeleton
+```python
+from dataclasses import dataclass
+from saqala import coalesce, from_objects
 
-This repository currently contains a spike skeleton for experimenting with
-schema type inference, not a working library.
+@dataclass(frozen=True)
+class Purchase:
+    id: int
+    amount: float
+    currency: str
+    discount: float | None = None
 
-- **Tooling:** [uv](https://docs.astral.sh/uv/) for dependency and build
-  management, Python 3.14 (`uv python install`, `uv sync`).
-- **Static checkers:** [mypy](https://mypy-lang.org/),
-  [ty](https://docs.astral.sh/ty/) and
-  [pyright](https://microsoft.github.io/pyright/) run on every commit (see
-  `.github/workflows/ci.yml`) and over type-inference fixtures.
-- **Package:** `src/saqala` holds a barebones runtime (`Relation`,
-  `from_objects`, `select`/`filter`/`drop`, `as_type`, `to_objects`, the
-  `Contains`/`Exact`/`ExactOrdered`/`Has`/`Lacks`/`And` predicates and
-  `schema_of` record extraction).
-- **Type-inference tests:** `tests/types/fixtures/*.py` are checked by all
-  three checkers through `tests/types/test_type_inference.py`. Expectations
-  are inline: `# E: substring` (every checker must flag the line) and
-  `# E[mypy]: substring` / `# E[ty]: ...` / `# E[pyright]: ...` for
-  checker-specific behavior. Run with `uv run pytest`.
+@dataclass(frozen=True)
+class Total:
+    id: int
+    total: float
+
+purchases = from_objects([Purchase(1, 10.0, "BRL"), Purchase(2, 250.0, "USD", 0.1)])
+
+totals = (
+    purchases
+    .filter(lambda p: (p.currency == "BRL") | (p.amount > 100))
+    .project(lambda p: Total(id=p.id, total=p.amount * (1 - coalesce(p.discount, 0.0))))
+)                      # Relation[Total]; nothing has executed yet
+totals.to_objects()    # list[Total]
+```
+
+mypy, pyright and ty all reject `p.amuont`, `p.currency > 100`,
+`p.discount > 1.0` (nullable) and `Total(id=p.id)` in that code, with no plugin.
+
+Record types are ordinary dataclasses, NamedTuples and TypedDicts. They import
+nothing from saqala.
+
+## Status
+
+Version 0: one relation at a time (`filter`, `project`, `select`,
+`add_columns`, `replace_columns`, `drop`, `rename`, `as_type`), four scalar
+types (`bool`, `int`, `float`, `str`, each optionally nullable), DuckDB. No
+joins or aggregation yet.
+
+The design decisions made for v0 are proposals awaiting review. Several depart
+from the specification because of what the type checkers turned out to
+support. Start with [docs/README.md](docs/README.md).
+
+## Does it need a mypy plugin?
+
+No for the typed path, yes for precise string-keyed operations.
+
+- **Out of the box, on mypy, pyright and ty:** sources, `filter`, `project`,
+  `as_type`, `to_objects`, structural contracts (`TypedDict`, `Protocol`) and
+  schema-preserving generic functions.
+- **Only when the query is built, unless the plugin is on:** `select('id',
+  gross=...)`, `add_columns`, `replace_columns`, `drop` and `rename` return
+  `Relation[DynamicRow]`. Python typing cannot compute a type from field names
+  given as strings.
+- **With `plugins = saqala.adapters.mypy_plugin`:** mypy computes the exact
+  result schema of those five operations and reports wrong names statically.
+
+Details and the evidence: [docs/specs/static-typing.md](docs/specs/static-typing.md).
+
+## Documentation
+
+- [docs/specs](docs/specs): the library as it is. Public API, domain model,
+  architecture, glossary, static typing matrix, open questions.
+- [docs/adr](docs/adr): why. ADR-026 to ADR-034, continuing the numbering of
+  the specification.
+- `typed-relational-dsl-specification.md` and
+  `typed-relational-schema-inference-design.md`: the product requirements and
+  the original design.
+- `constitution.md`: the design principles the code follows.
+
+## Development
+
+Python 3.14 and [uv](https://docs.astral.sh/uv/).
 
 ```sh
-uv sync                # create .venv on Python 3.14 and install dev tools
-uv run pytest          # runtime tests + per-checker inference fixtures
-uv run mypy src tests
-uv run ty check
+uv sync                # create .venv and install dev tools
+uv run pytest          # domain, contract, DuckDB and type-checker fixture tests
+uv run mypy
 uv run pyright
+uv run ty check
 ```
+
+Layout:
+
+```text
+src/saqala/domain        schemas, typing rules, predicates; standard library only
+src/saqala/application   relations, rows, records, the runtime port
+src/saqala/adapters      Ibis runtime, mypy plugin
+tests/probes             hypotheses about what type checkers do on their own
+tests/static             the public API under mypy, pyright and ty
+```
+
+Type-checker fixtures carry inline expectations: `# E` (every checker must
+report an error on this line), `# E: text`, `# E[mypy,ty]: text`. A line
+without a marker must be clean. `tests/test_static_typing.py` runs them.
