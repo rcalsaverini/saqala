@@ -90,3 +90,14 @@ The matrix above preserves the M0 observations. The following entries record the
 | M0-04, M0-11, M0-18, M0-19 | **Newly implemented** for supported method receivers. Explicit absence is retained and propagated. Add and rename reject unknown destinations, preserve existing collisions, and accept proven absence. Rename is simultaneous and drop preserves an open remainder. | M3 owns annotation lowering. M4 owns exact POPO shape. M5 owns presence and absence proofs at symbolic generic call sites. |
 | M0-01–03, M0-09, M0-14–17 | **Remaining blockers.** No new annotation syntax, cross-family canonical matching, static order or exact scalar matching was introduced. | M3/M4, with M5 consuming those facts in generic calls. |
 | M0-12, M0-13, M0-20 | **Remaining hypotheses.** Open typed results expose concrete facts. Composition, substitution, and universal rejection of lossy bodies still need a symbolic result that preserves the caller's schema variable. | M5, after M2–M4 prerequisites. |
+
+## M2 capability update
+
+See the [M2 report](type-system-m2.md) for the before/after hook trace and the regression coverage.
+
+| Baseline IDs | M2 status | Remaining dependency |
+|---|---|---|
+| M0-07 | **Implemented for native TypedDict bounds.** Literal projection infers a closed result from proven fields inside the definition, including aliases and nested generics. An uncalled body selecting an unknown field fails independently of its result annotation. | M3 must lower the original predicate and shape markers onto evidence the projection hook can consume. |
+| M0-08, M0-10 | **Previously implemented, verified.** Concrete projection and typed materialization remain working. Composition preserves the caller's S through filter and then closes a distinct projected shape. | The predicate-only input syntax still needs M3. M4 owns exact cross-family record association. |
+| M0-04, M0-17, M0-18, M0-19 | **Bounded projection verified.** Unknown and proven absent names have distinct diagnostics. A native writable string bound rejects integer, nullable and missing inputs. A covariant read-only field does not prove exact scalar identity. Projection hides forbidden and optional fields from its callback view. | M3/M4 supply general predicate and exact scalar evidence. M5 supplies symbolic call-site proof. |
+| M0-11–13, M0-20 | **Still open.** Closed projection provides no evidence of preserving the unknown remainder. A native return promising the original S rejects the projected result. | Symbolic append, substitution, composition and the aspirational invalid body remain M5. |
