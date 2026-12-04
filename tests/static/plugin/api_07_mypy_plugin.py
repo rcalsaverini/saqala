@@ -83,14 +83,14 @@ def walkthrough(purchases: Relation[Purchase]) -> None:
 def every_record_family(tuples: Relation[PurchaseTuple], dicts: Relation[PurchaseDict]) -> None:
     assert_type(tuples.select("id", gross=lambda p: p.amount * 2), Relation[IdGross])  # E[pyright,ty]
     assert_type(dicts.select("id", gross=lambda p: p["amount"] * 2), Relation[IdGross])  # E[pyright,ty]
-    assert_type(dicts.rename({"amount": "gross"}).select("id", "gross"), Relation[IdGross])  # E[pyright,ty]
+    assert_type(dicts.select("id", "amount").rename({"amount": "gross"}), Relation[IdGross])  # E[pyright,ty]
     assert_type(tuples.select(id=lambda p: p.id > 1, gross=lambda p: p.amount), Relation[IdGross])  # E
 
 
 def open_inputs_stay_open(untaxed: Relation[Untaxed], dicts: Relation[PurchaseDict]) -> Relation[Taxed]:
     """A row type is a lower bound, so only a projection proves the full set of columns."""
-    assert_type(dicts.add_columns(tax=lambda p: p["amount"]), Relation[IdGross])  # E
-    assert_type(dicts.drop("id").add_columns(tax=lambda p: p["amount"]), Relation[Taxed])  # E[pyright,ty]
+    dicts.add_columns(tax=lambda p: p["amount"])  # E[mypy]: RSC204: cannot establish absence of: tax
+    dicts.drop("id").add_columns(tax=lambda p: p["amount"])  # E[mypy]: RSC204: cannot establish absence of: tax
     return untaxed.add_columns(tax=lambda p: p["amount"] * 0.15)  # E[pyright,ty]
 
 
@@ -110,7 +110,7 @@ def rejected(purchases: Relation[Purchase]) -> None:
     purchases.add_columns(amount=lambda p: p.amount)  # E[mypy]: RSC203
     purchases.replace_columns(tax=lambda p: p.amount)  # E[mypy]: RSC201
     purchases.drop("tax")  # E[mypy]: RSC201
-    purchases.drop("id", "amount", "currency")  # E[mypy]: RSC101
+    purchases.select("id", "amount", "currency").drop("id", "amount", "currency")  # E[mypy]: RSC101
     purchases.rename({"amount": "id"})  # E[mypy]: RSC101
     purchases.rename({"tax": "vat"})  # E[mypy]: RSC201
     purchases.select("id", gross=lambda p: p.amount).filter(lambda p: p["amount"] > 1)  # E[mypy]: amount

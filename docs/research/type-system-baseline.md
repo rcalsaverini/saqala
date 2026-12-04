@@ -77,3 +77,16 @@ No diagnostic rejects the PEP 695 bound syntax itself. The broken aliases still 
 - Revisit ADR-031 and ADR-033 in M4 for exact-schema source guarantees and the distinction between runtime value coercion and logical membership. Keep ADR-030 and ADR-032's translation and runtime boundaries. Update ADR-034's deferred-scope discussion once M5 produces evidence about symbolic terms.
 
 These are proposals for later review. See [v0 decisions](../README.md#adrs-decisions), [v0 open questions](../specs/open-questions.md), [public API](../specs/public-api.md), [static typing evidence](../specs/static-typing.md) and the [original specification](../../typed-relational-dsl-specification.md).
+
+## M1 capability update
+
+The matrix above preserves the M0 observations. The following entries record the M1 implementation and regression results. See the [M1 report](type-system-m1.md) for commands, diagnostics and proposed ADR changes.
+
+| Baseline IDs | M1 status | Remaining dependency |
+|---|---|---|
+| M0-05, M0-06 | **Previously implemented, verified.** POPO source inference, typed record projection, null handling and materialization remain covered by the native fixtures and the M1 controls. | M4 still owns exact logical identity and witness boundaries across record families. |
+| M0-07, M0-08 | **Previously implemented, verified** for concrete literal projection and checked materialization. | M2 owns bound-based projection. M3 owns predicate-only input annotations. |
+| M0-10 | **Previously implemented, verified.** A native bounded filter returns the caller's inferred record type. | M3 owns the predicate syntax and its callback facts. |
+| M0-04, M0-11, M0-18, M0-19 | **Newly implemented** for supported method receivers. Explicit absence is retained and propagated. Add and rename reject unknown destinations, preserve existing collisions, and accept proven absence. Rename is simultaneous and drop preserves an open remainder. | M3 owns annotation lowering. M4 owns exact POPO shape. M5 owns presence and absence proofs at symbolic generic call sites. |
+| M0-01–03, M0-09, M0-14–17 | **Remaining blockers.** No new annotation syntax, cross-family canonical matching, static order or exact scalar matching was introduced. | M3/M4, with M5 consuming those facts in generic calls. |
+| M0-12, M0-13, M0-20 | **Remaining hypotheses.** Open typed results expose concrete facts. Composition, substitution, and universal rejection of lossy bodies still need a symbolic result that preserves the caller's schema variable. | M5, after M2–M4 prerequisites. |
