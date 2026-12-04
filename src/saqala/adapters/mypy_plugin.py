@@ -10,8 +10,8 @@ Without the plugin `select`, `add_columns`, `replace_columns`, `drop` and
 anonymous TypedDict computed from the literal names in the call, misspelled
 names are reported, and `as_type` is checked against the target record.
 
-The result schema is computed by the same schema algebra the runtime uses, so
-the two cannot disagree on names or order.
+The plugin uses the runtime's schema algebra for known names and the domain
+predicate solver to require proof of absence on open inputs.
 
 A row type is a lower bound, because relations are covariant: a
 `Relation[Purchase]` may hold more columns than `Purchase` declares. The
@@ -39,6 +39,7 @@ from mypy.types import (
 )
 
 from ..domain.errors import SchemaError
+from ..domain.predicates import Facts
 from ..domain.scalars import ScalarKind, ScalarType
 from ..domain.schema import Field, Schema
 
@@ -52,10 +53,20 @@ class _Row:
 
     fields: Mapping[str, Type]
     exact: bool
+    absent: frozenset[str] = frozenset()
 
     @property
     def schema(self) -> Schema:
         return _names_only(self.fields)
+
+    def require_absent(self, destinations: frozenset[str]) -> None:
+        """Prove absence after the schema algebra has ruled out known collisions."""
+        # Restrict evidence to these destinations. None is a required field, so
+        # the proof needs only explicit absence and closure, with no scalar types.
+        evidence = Facts.build({}, self.absent, closed=self.exact)
+        proof = evidence.prove(Facts.build({}, destinations))
+        if not proof.proven:
+            raise SchemaError(proof.code, proof.reason)
 
 
 def _names_only(names: Sequence[str] | Mapping[str, Type]) -> Schema:
@@ -67,11 +78,15 @@ def _row(row: Type) -> _Row | None:
     """Columns of a TypedDict, NamedTuple or dataclass row type; None when they are not known."""
     proper = get_proper_type(row)
     if isinstance(proper, TypedDictType):
-        absent = {name for name, item in proper.items.items() if isinstance(get_proper_type(item), UninhabitedType)}
+        absent = frozenset(
+            name
+            for name in proper.readonly_keys - proper.required_keys
+            if isinstance(get_proper_type(proper.items[name]), UninhabitedType)
+        )
         if proper.required_keys != proper.items.keys() - absent:
             return None
         fields = {name: item for name, item in proper.items.items() if name not in absent}
-        return _Row(fields, proper.is_closed)
+        return _Row(fields, proper.is_closed, absent)
     if isinstance(proper, TupleType) and proper.partial_fallback.type.is_named_tuple:
         names = proper.partial_fallback.type.metadata.get("namedtuple", {}).get("fields")
         return None if names is None else _Row(dict(zip(names, proper.items, strict=True)), False)
@@ -117,15 +132,18 @@ def _computed(ctx: MethodContext, index: int) -> dict[str, Type] | None:
     return columns
 
 
-def _relation(ctx: MethodContext, fields: Mapping[str, Type], exact: bool) -> Type:
+def _relation(
+    ctx: MethodContext, fields: Mapping[str, Type], exact: bool, absent: frozenset[str] = frozenset()
+) -> Type:
     result = get_proper_type(ctx.default_return_type)
     if not isinstance(result, Instance):
         return ctx.default_return_type
-    if not fields:
+    if exact and not fields:
         ctx.api.fail("RSC101: a relation needs at least one field", ctx.context)
         return ctx.default_return_type
     fallback = ctx.api.named_generic_type("typing._TypedDict", [])
-    shape = TypedDictType(dict(fields), set(fields), set(), fallback, is_closed=exact)
+    forbidden = {} if exact else {name: UninhabitedType() for name in sorted(absent)}
+    shape = TypedDictType({**fields, **forbidden}, set(fields), set(forbidden), fallback, is_closed=exact)
     return result.copy_modified(args=[shape])
 
 
@@ -161,7 +179,8 @@ def _add_columns(ctx: MethodContext, row: _Row) -> Type:
     if computed is None:
         return ctx.default_return_type
     row.schema.add(_names_only(computed).fields)
-    return _relation(ctx, {**row.fields, **computed}, row.exact)
+    row.require_absent(frozenset(computed))
+    return _relation(ctx, {**row.fields, **computed}, row.exact, row.absent.difference(computed))
 
 
 @_checked
@@ -170,7 +189,7 @@ def _replace_columns(ctx: MethodContext, row: _Row) -> Type:
     if computed is None:
         return ctx.default_return_type
     row.schema.replace(_names_only(computed).fields)
-    return _relation(ctx, {**row.fields, **computed}, row.exact)
+    return _relation(ctx, {**row.fields, **computed}, row.exact, row.absent)
 
 
 @_checked
@@ -179,7 +198,7 @@ def _drop(ctx: MethodContext, row: _Row) -> Type:
     if names is None:
         return ctx.default_return_type
     remaining = row.schema.drop(names)
-    return _relation(ctx, {name: row.fields[name] for name in remaining.names}, row.exact)
+    return _relation(ctx, {name: row.fields[name] for name in remaining.names}, row.exact, row.absent.union(names))
 
 
 @_checked
@@ -193,7 +212,10 @@ def _rename(ctx: MethodContext, row: _Row) -> Type:
             return ctx.default_return_type
         renames[old.value] = new.value
     renamed = row.schema.rename(renames)
-    return _relation(ctx, dict(zip(renamed.names, row.fields.values(), strict=True)), row.exact)
+    destinations = frozenset(renames.values())
+    row.require_absent(destinations.difference(renames))
+    absent = row.absent.union(renames) - destinations
+    return _relation(ctx, dict(zip(renamed.names, row.fields.values(), strict=True)), row.exact, absent)
 
 
 @_checked
