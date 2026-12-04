@@ -46,7 +46,7 @@ venv = ".venv"
 
 [tool.ty.src]
 include = ["src", "tests"]
-exclude = ["tests/probes", "tests/static"]
+exclude = ["tests/probes", "tests/static", "tests/aspirational"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
