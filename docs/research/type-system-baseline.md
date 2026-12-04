@@ -101,3 +101,15 @@ See the [M2 report](type-system-m2.md) for the before/after hook trace and the r
 | M0-08, M0-10 | **Previously implemented, verified.** Concrete projection and typed materialization remain working. Composition preserves the caller's S through filter and then closes a distinct projected shape. | The predicate-only input syntax still needs M3. M4 owns exact cross-family record association. |
 | M0-04, M0-17, M0-18, M0-19 | **Bounded projection verified.** Unknown and proven absent names have distinct diagnostics. A native writable string bound rejects integer, nullable and missing inputs. A covariant read-only field does not prove exact scalar identity. Projection hides forbidden and optional fields from its callback view. | M3/M4 supply general predicate and exact scalar evidence. M5 supplies symbolic call-site proof. |
 | M0-11–13, M0-20 | **Still open.** Closed projection provides no evidence of preserving the unknown remainder. A native return promising the original S rejects the projected result. | Symbolic append, substitution, composition and the aspirational invalid body remain M5. |
+
+## M3 capability update
+
+The [M3 report](type-system-m3.md) records the hook experiments, incremental checks and [aspirational transcript](type-system-m3.mypy.txt).
+
+| Baseline IDs | M3 status | Remaining dependency |
+|---|---|---|
+| M0-01–04 | **Implemented for the TypedDict carrier.** Literal field names, concrete scalar shape, `Has`, `Lacks` and nested `And` lower through the public annotation hook. Invalid names, scalar types, duplicates and contradictory predicates are rejected. | M4 owns distinct canonical schema identity and order witnesses. |
+| M0-07–08 | **Implemented.** The original `Has` bound feeds M2's context-independent closed projection. A predicate-only SKU relation can project and materialize into the declared record via `as_type`. | M4 owns general association and cross-family conversion. |
+| M0-09–10, M0-14 | **Implemented for TypedDict inputs.** `Contains` accepts compatible wider rows. `Exact` accepts closed structural matches regardless of declaration order. Bracket-style generic callbacks preserve S and hide negative witnesses. | M4 owns unified POPO satisfaction, attribute callback representation and raw/materialized witness isolation. |
+| M0-15, M0-17–19 | **Partial.** Isolated structural contracts reject wrong scalar types, known-present forbidden fields and unknown absence. `ExactOrdered` and the analogous dataclass cases remain outside that carrier. | M4 supplies order and cross-family evidence. M5 consumes the bounds in symbolic call-site checking. |
+| M0-11–13, M0-20 | **Open.** Lowered predicates support native generics, but do not establish symbolic append, substitution or the lossy-body diagnostic. | M5. |

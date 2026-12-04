@@ -1,4 +1,4 @@
-"""Optional mypy plugin: precise types for the string-keyed operations.
+"""Optional mypy plugin for schema annotations and string-keyed operations.
 
 Enable it in the mypy configuration::
 
@@ -25,16 +25,20 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 
 from mypy.nodes import DictExpr, StrExpr
-from mypy.plugin import MethodContext, MethodSigContext, Plugin
+from mypy.plugin import AnalyzeTypeContext, MethodContext, MethodSigContext, Plugin
+from mypy.semanal_shared import has_placeholder
 from mypy.subtypes import is_subtype
 from mypy.types import (
+    AnyType,
     CallableType,
     Instance,
     LiteralType,
     NoneType,
+    PlaceholderType,
     ProperType,
     TupleType,
     Type,
+    TypeOfAny,
     TypedDictType,
     TypeVarType,
     UnionType,
@@ -44,12 +48,190 @@ from mypy.types import (
 
 from ..domain.errors import SchemaError
 from ..domain.predicates import Facts
-from ..domain.scalars import ScalarKind, ScalarType
+from ..domain.scalars import ScalarKind, ScalarType, scalar_of
 from ..domain.schema import Field, Schema
 
 RELATION = "saqala.application.relation.Relation"
 _ANY_SCALAR = ScalarType(ScalarKind.BOOL)
 
+
+# Annotation analysis
+
+_FIELD_TERM = "saqala._FieldAnnotation"
+_SCALAR_TYPES = {f"builtins.{typ.__name__}": scalar_of(typ) for typ in (bool, int, float, str)}
+_SCALAR_NAMES = {scalar.kind: name for name, scalar in _SCALAR_TYPES.items()}
+
+
+def _is_pending(typ: ProperType) -> bool:
+    """Incomplete names can arrive as a placeholder or an analyzer sentinel."""
+    if isinstance(typ, AnyType):
+        return typ.type_of_any == TypeOfAny.special_form
+    if isinstance(typ, UnionType):
+        return any(_is_pending(get_proper_type(item)) for item in typ.items)
+    return has_placeholder(typ)
+
+
+def logical_scalar(typ: Type) -> ScalarType | None:
+    """Decode an exact scalar spelling, without host subtyping or promotion."""
+    scalar = get_proper_type(typ)
+    if isinstance(scalar, UnionType) and len(scalar.items) == 2:
+        left, right = scalar.items
+        if isinstance(get_proper_type(right), NoneType):
+            left, right = right, left
+        if isinstance(get_proper_type(left), NoneType) and (base := logical_scalar(right)) is not None:
+            return base.with_nullable(True)
+    if isinstance(scalar, Instance):
+        return _SCALAR_TYPES.get(scalar.type.fullname)
+    return None
+
+
+def forbidden_keys(shape: TypedDictType) -> frozenset[str]:
+    return frozenset(
+        name
+        for name in shape.readonly_keys - shape.required_keys
+        if isinstance(get_proper_type(shape.items[name]), UninhabitedType)
+    )
+
+
+def _field_name(typ: ProperType) -> str:
+    if (
+        isinstance(typ, LiteralType)
+        and typ.fallback.type.fullname == "builtins.str"
+        and isinstance(typ.value, str)
+        and typ.value
+    ):
+        return typ.value
+    raise SchemaError("RSC101", "expected a single non-empty string Literal for the field name")
+
+
+def _scalar(typ: Type) -> ScalarType:
+    scalar = logical_scalar(typ)
+    if scalar is None:
+        raise SchemaError("RSC101", f"unsupported scalar type {typ}; expected bool, int, float or str, optionally nullable")
+    return scalar
+
+
+def _shape(
+    ctx: AnalyzeTypeContext,
+    fields: Mapping[str, Type],
+    *,
+    closed: bool = False,
+    absent: frozenset[str] = frozenset(),
+) -> TypedDictType:
+    witnesses = {name: UninhabitedType() for name in sorted(absent)}
+    return TypedDictType(
+        {**fields, **witnesses},
+        set(fields),
+        set(witnesses),
+        ctx.api.named_type("typing._TypedDict", []),
+        line=ctx.context.line,
+        column=ctx.context.column,
+        is_closed=closed,
+    )
+
+
+def _host_scalar(ctx: AnalyzeTypeContext, scalar: ScalarType) -> Type:
+    base = ctx.api.named_type(_SCALAR_NAMES[scalar.kind], [])
+    return UnionType.make_union([base, NoneType()]) if scalar.nullable else base
+
+
+def _facts(shape: ProperType, operator: str) -> Facts:
+    if not isinstance(shape, TypedDictType):
+        raise SchemaError("RSC101", f"{operator} expects schema predicates or a closed schema shape")
+    absent = forbidden_keys(shape)
+    if shape.required_keys != shape.items.keys() - absent or shape.required_keys & shape.readonly_keys:
+        raise SchemaError("RSC101", f"{operator} requires exact scalar evidence from required writable fields")
+    if "" in shape.items:
+        raise SchemaError("RSC101", "field names must be non-empty strings")
+    return Facts.build(
+        {name: _scalar(shape.items[name]) for name in shape.required_keys}, absent, closed=shape.is_closed
+    )
+
+
+def _schema_fields(args: list[ProperType]) -> dict[str, Type]:
+    fields: list[Field] = []
+    types: dict[str, Type] = {}
+    for arg in args:
+        if not isinstance(arg, Instance) or arg.type.fullname != _FIELD_TERM:
+            raise SchemaError("RSC101", "Schema expects Field annotations")
+        name = _field_name(get_proper_type(arg.args[0]))
+        host_type = arg.args[1]
+        fields.append(Field(name, _scalar(host_type)))
+        types[name] = host_type
+    Schema(tuple(fields))  # Validate names and duplicates before exposing the shape.
+    return types
+
+
+def _lower(ctx: AnalyzeTypeContext, operator: str, args: list[ProperType]) -> Type:
+    if operator == "Schema":
+        return _shape(ctx, _schema_fields(args), closed=True)
+    if operator == "And":
+        facts = Facts.build({})
+        for arg in args:
+            facts = facts.merge(_facts(arg, operator))
+        return _shape(
+            ctx, {name: _host_scalar(ctx, scalar) for name, scalar in facts.required},
+            closed=facts.closed, absent=facts.absent,
+        )
+    if operator in {"Contains", "Exact"}:
+        shape = args[0]
+        if not isinstance(shape, TypedDictType) or not shape.is_closed:
+            raise SchemaError("RSC101", f"{operator} expects a closed Schema shape")
+        _facts(shape, operator)
+        return _shape(
+            ctx, {name: value for name, value in shape.items.items() if name in shape.required_keys},
+            closed=operator == "Exact",
+        )
+    name = _field_name(args[0])
+    if operator == "Lacks":
+        return _shape(ctx, {}, absent=frozenset({name}))
+    _scalar(args[1])
+    if operator == "Field":
+        return ctx.api.named_type(_FIELD_TERM, list(args))
+    return _shape(ctx, {name: args[1]})
+
+
+def _annotation(fullname: str, operator: str, arity: int | None) -> Callable[[AnalyzeTypeContext], Type]:
+    def analyze(ctx: AnalyzeTypeContext) -> Type:
+        args = ctx.type.args
+        if not args and not ctx.type.empty_tuple_index:
+            # Bare annotations still refer to the existing runtime classes.
+            return ctx.api.named_type(fullname, [])
+        try:
+            if arity is not None and len(args) != arity:
+                raise SchemaError("RSC101", f"{operator} expects {arity} type argument(s)")
+            if operator == "And" and len(args) < 2:
+                raise SchemaError("RSC101", "And expects at least two predicates")
+            analyzed = [get_proper_type(ctx.api.analyze_type(arg)) for arg in args]
+            if any(_is_pending(arg) for arg in analyzed):
+                # Analyzing the argument schedules another semantic pass.
+                # Keep the enclosing alias incomplete until it can be lowered.
+                return PlaceholderType(fullname, [], ctx.context.line)
+            if any(isinstance(arg, AnyType) and arg.type_of_any == TypeOfAny.from_error for arg in analyzed):
+                return AnyType(TypeOfAny.from_error)
+            return _lower(ctx, operator, analyzed)
+        except SchemaError as error:
+            ctx.api.fail(str(error), ctx.context)
+            return AnyType(TypeOfAny.from_error)
+
+    return analyze
+
+
+TYPE_ANALYZERS = {
+    f"saqala.domain.{module}.{operator}": _annotation(f"saqala.domain.{module}.{operator}", operator, arity)
+    for module, operator, arity in (
+        ("schema", "Field", 2),
+        ("schema", "Schema", None),
+        ("predicates", "Has", 2),
+        ("predicates", "Lacks", 1),
+        ("predicates", "And", None),
+        ("predicates", "Contains", 1),
+        ("predicates", "Exact", 1),
+    )
+}
+
+
+# Method checking
 
 @dataclass(frozen=True)
 class _Row:
@@ -79,19 +261,11 @@ def _names_only(names: Sequence[str] | Mapping[str, Type]) -> Schema:
     return Schema(tuple(Field(name, _ANY_SCALAR) for name in names))
 
 
-def _forbidden_keys(shape: TypedDictType) -> frozenset[str]:
-    return frozenset(
-        name
-        for name in shape.readonly_keys - shape.required_keys
-        if isinstance(get_proper_type(shape.items[name]), UninhabitedType)
-    )
-
-
 def _row(row: Type) -> _Row | None:
     """Columns of a TypedDict, NamedTuple or dataclass row type; None when they are not known."""
     proper = get_proper_type(row)
     if isinstance(proper, TypedDictType):
-        absent = _forbidden_keys(proper)
+        absent = forbidden_keys(proper)
         if proper.required_keys != proper.items.keys() - absent:
             return None
         fields = {name: item for name, item in proper.items.items() if name not in absent}
@@ -119,17 +293,6 @@ def _receiver(ctx: MethodContext) -> _Row | None:
     return _row(shape) if shape is not None else None
 
 
-def _is_projection_scalar(typ: Type) -> bool:
-    """Whether the bound spells a supported logical scalar, possibly nullable."""
-    scalar = get_proper_type(typ)
-    if isinstance(scalar, UnionType):
-        non_null = [item for item in scalar.items if not isinstance(get_proper_type(item), NoneType)]
-        return len(scalar.items) == 2 and len(non_null) == 1 and _is_projection_scalar(non_null[0])
-    return isinstance(scalar, Instance) and scalar.type.fullname in {
-        "builtins.bool", "builtins.int", "builtins.float", "builtins.str",
-    }
-
-
 def _projection_receiver(ctx: MethodContext) -> _Row | None:
     """Read a native bound as evidence only for a projection that discards S."""
     shape = _row_argument(ctx.type)
@@ -138,7 +301,7 @@ def _projection_receiver(ctx: MethodContext) -> _Row | None:
     bound = get_proper_type(shape.upper_bound)
     if not isinstance(bound, TypedDictType):
         return None
-    absent = _forbidden_keys(bound)
+    absent = forbidden_keys(bound)
     fields = {name: value for name, value in bound.items.items() if name in bound.required_keys}
     for name in _literal_names(ctx, 0) or ():
         if name in absent or (bound.is_closed and name not in bound.items):
@@ -147,14 +310,19 @@ def _projection_receiver(ctx: MethodContext) -> _Row | None:
             raise SchemaError("RSC202", f"schema bound does not establish field {name!r}")
         if name in bound.readonly_keys:
             raise SchemaError("RSC202", f"schema bound does not establish an exact type for read-only field {name!r}")
-        if not _is_projection_scalar(fields[name]):
+        if logical_scalar(fields[name]) is None:
             raise SchemaError("RSC202", f"schema bound does not establish a supported scalar type for field {name!r}")
     return _Row(fields, exact=False, absent=absent)
 
 
 def _callback_signature(ctx: MethodSigContext) -> CallableType:
     """Hide absence witnesses from TypedDict indexing inside row callbacks."""
-    return _readable_callback_signature(ctx, _row_argument(ctx.type))
+    shape = _row_argument(ctx.type)
+    if isinstance(shape, TypeVarType):
+        bound = get_proper_type(shape.upper_bound)
+        if isinstance(bound, TypedDictType):
+            return _readable_callback_signature(ctx, bound, bound.items.keys() - bound.required_keys)
+    return _readable_callback_signature(ctx, shape)
 
 
 def _projection_signature(ctx: MethodSigContext) -> CallableType:
@@ -167,7 +335,7 @@ def _projection_signature(ctx: MethodSigContext) -> CallableType:
             readable = {
                 name
                 for name in bound.required_keys - bound.readonly_keys
-                if _is_projection_scalar(bound.items[name])
+                if logical_scalar(bound.items[name]) is not None
             }
             unreadable = bound.items.keys() - readable
             return _readable_callback_signature(ctx, bound, unreadable)
@@ -180,7 +348,7 @@ def _readable_callback_signature(
     signature = ctx.default_signature
     if not isinstance(shape, TypedDictType):
         return signature
-    hidden = _forbidden_keys(shape) if unreadable is None else unreadable
+    hidden = forbidden_keys(shape) if unreadable is None else unreadable
     if not hidden:
         return signature
     readable = TypedDictType(
@@ -188,7 +356,7 @@ def _readable_callback_signature(
         shape.required_keys.difference(hidden),
         shape.readonly_keys.difference(hidden),
         ctx.api.named_generic_type("typing._TypedDict", []),
-        is_closed=shape.is_closed and hidden <= _forbidden_keys(shape),
+        is_closed=shape.is_closed and hidden <= forbidden_keys(shape),
     )
     args = []
     for arg in signature.arg_types:
@@ -266,7 +434,7 @@ def _select(ctx: MethodContext, row: _Row) -> Type:
         return ctx.default_return_type
     if isinstance(_row_argument(ctx.type), TypeVarType):
         for name, scalar in computed.items():
-            if not _is_projection_scalar(scalar):
+            if logical_scalar(scalar) is None:
                 raise SchemaError("RSC202", f"cannot establish a supported scalar type for computed field {name!r}")
     kept = row.schema.project(names)
     Schema(kept.fields + _names_only(computed).fields)  # selected and computed names must not collide
@@ -350,6 +518,9 @@ _CALLBACK_METHODS = {f"{RELATION}.{name}" for name in ("filter", "project", "add
 
 
 class SaqalaPlugin(Plugin):
+    def get_type_analyze_hook(self, fullname: str) -> Callable[[AnalyzeTypeContext], Type] | None:
+        return TYPE_ANALYZERS.get(fullname)
+
     def get_method_hook(self, fullname: str) -> Callable[[MethodContext], Type] | None:
         return _HOOKS.get(fullname)
 
