@@ -16,6 +16,7 @@ Suites:
 
 A ``plugin`` subdirectory holds fixtures that mypy checks with that directory's
 ``mypy.ini`` (which loads a plugin); pyright and ty check them unassisted.
+The ``annotations`` suite checks Saqala's annotation language with mypy.
 """
 
 from __future__ import annotations
@@ -47,6 +48,7 @@ class Suite:
 
     directory: Path
     config: Path
+    checkers: tuple[str, ...] = CHECKERS
 
     @property
     def mypy_config(self) -> Path | None:
@@ -63,6 +65,7 @@ SUITES = (
     Suite(TESTS / "probes" / "plugin", TESTS / "probes"),
     Suite(TESTS / "static", TESTS / "static"),
     Suite(TESTS / "static" / "plugin", TESTS / "static"),
+    Suite(TESTS / "static" / "annotations", TESTS / "static", ("mypy",)),
 )
 
 
@@ -134,14 +137,15 @@ def _expectations(fixture: Path, checker: str) -> dict[int, list[str]]:
 
 
 CASES = [
-    pytest.param(suite, fixture, id=str(fixture.relative_to(TESTS).with_suffix("")))
+    pytest.param(checker, suite, fixture, id=f"{checker}-{fixture.relative_to(TESTS).with_suffix('')}")
+    for checker in CHECKERS
     for suite in SUITES
+    if checker in suite.checkers
     for fixture in suite.fixtures
 ]
 
 
-@pytest.mark.parametrize(("suite", "fixture"), CASES)
-@pytest.mark.parametrize("checker", CHECKERS)
+@pytest.mark.parametrize(("checker", "suite", "fixture"), CASES)
 def test_fixture(checker: str, suite: Suite, fixture: Path) -> None:
     reported = _diagnostics(checker, suite).get(fixture.resolve(), {})
     expected = _expectations(fixture, checker)
