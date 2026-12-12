@@ -39,7 +39,15 @@ mypy, pyright and ty all reject `p.amuont`, `p.currency > 100`,
 Record types are ordinary dataclasses, NamedTuples and TypedDicts. They import
 nothing from saqala.
 
+## Why Saqala?
+
+Relational queries often lose the connection between a Python record type and the schema produced by an expression. Saqala investigates how far ordinary Python typing can preserve that connection: a projection into a declared record can be checked by a general-purpose type checker before any database work happens. Unlike a schema validator alone, the typed path also carries the output record type into downstream Python code. Ibis supplies execution rather than being replaced by another query engine.
+
+This is also a type-system experiment: computed string-keyed schemas require a mypy extension today, while the record-based path works with multiple checkers. See the [static typing matrix](docs/specs/static-typing.md) for the evidence and boundaries.
+
 ## Status
+
+**Maturity: Active development (experimental API).** Not a stable release.
 
 Version 0: one relation at a time (`filter`, `project`, `select`,
 `add_columns`, `replace_columns`, `drop`, `rename`, `as_type`), four scalar
